@@ -1,265 +1,146 @@
-name: Image
+name: Image (latest upstream tag)
 
-# The image is only rebuilt when something upstream actually moved:
+# Build the zlwu packaging image for the latest stable release of
+# weicj/vLLM-2080Ti-Definitive. Since 0.3.x, upstream ships a Dockerfile and
+# build.sh that compile the SM75 runtime inside a container; this workflow
+# checks out that tag and runs its build unchanged. All compilation happens on
+# GitHub-hosted runners, never on homelab hosts.
 #
-#   * the pinned CUDA base image digests (devel = builder, base = runtime)
-#   * a new stable release of weicj/vLLM-2080Ti-Definitive on the same release
-#     line as the pinned one (v0.2.2 -> v0.2.2-post2): this builds directly and
-#     records the new ref in .github/vllm-ref afterwards
-#   * a new stable release on a different minor/major line (v0.2.x -> v0.3.0):
-#     this opens a pull request instead, because it is a runtime migration
-#   * a change to the build recipe in this repository
-#
-# There is deliberately no "rebuild on every push / every week" behaviour: a
-# full build compiles vLLM from source, so the scheduled job is a *check* that
-# only escalates to a build when a base digest or the upstream ref moved.
-#
-# `.github/vllm-ref` is the recorded last-built upstream release, not a
-# hand-maintained gate: the workflow updates it after a successful push. Every
-# image also carries that ref as a tag (`v0.2.2-post2`) and as the label
-# `io.github.zlwu.upstream-ref`, so a running deployment can be traced back to
-# the upstream tag without reading the Actions log.
+# The image entrypoint is upstream's `vllm serve`; the host-side launcher
+# (launcher.sh, profiles/, tools/ from the same tag) is not in the image.
+# Tests on danlu use that launcher with this image tag. The old 0.2.x image
+# keeps :latest until the 0.3.x service wrapper has been validated, so this
+# workflow publishes only immutable per-release and sha tags.
 
 on:
   push:
     branches: [main]
     paths:
-      - 'Dockerfile'
-      - 'entrypoint.sh'
-      - 'relax-flashqla-build-guard.py'
-      - '.github/cuda-base'
-      - '.github/vllm-ref'
       - '.github/workflows/image.yml'
-  pull_request:
-    branches: [main]
   workflow_dispatch:
     inputs:
       vllm_ref:
-        description: 'Override the pinned upstream release tag (empty = keep .github/vllm-ref)'
+        description: 'Upstream release tag to build (empty = latest stable release)'
         required: false
         default: ''
       max_jobs:
-        description: 'Compiler parallelism; lower it if the runner runs out of memory'
+        description: 'MAX_JOBS passed to the upstream build'
         required: false
-        default: '4'
+        default: '2'
   schedule:
-    # Poll for new CUDA base images and upstream releases. A same-line release
-    # builds straight away; a different release line opens a pull request.
     - cron: '23 0 * * *'
 
 permissions:
   contents: write
   packages: write
-  pull-requests: write
 
 concurrency:
-  group: image-${{ github.ref }}
+  group: image-upstream
   cancel-in-progress: false
 
 env:
   IMAGE_NAME: ghcr.io/${{ github.repository }}
   UPSTREAM_REPO: weicj/vLLM-2080Ti-Definitive
-  BOT_BRANCH: automation/upstream-sync
 
 jobs:
-  # Cheap pull-request gate: builds only the toolchain stage (minutes) instead
-  # of the hours-long runtime build.
-  validate:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Install validation tools
-        run: sudo apt-get update && sudo apt-get install -y shellcheck
-
-      - name: Validate shell script and Dockerfile toolchain
-        run: |
-          shellcheck entrypoint.sh
-          docker build --target toolchain -f Dockerfile .
-
-      - name: Check for committed secrets or real infrastructure data
-        run: |
-          test -z "$(git ls-files | grep -E '(^|/)(\.env|.*\.secret|.*\.pem|.*\.key)$' || true)"
-          if git grep -nIE '192\.168\.|BEGIN [A-Z ]*PRIVATE KEY' -- . ; then
-            echo 'Found host addresses or private keys in tracked files.' >&2
-            exit 1
-          fi
-
-  detect:
-    if: github.event_name != 'pull_request'
+  resolve:
     runs-on: ubuntu-latest
     outputs:
-      build: ${{ steps.decide.outputs.build }}
-      cuda_devel: ${{ steps.decide.outputs.cuda_devel }}
-      cuda_runtime: ${{ steps.decide.outputs.cuda_runtime }}
-      base_changed: ${{ steps.decide.outputs.base_changed }}
-      vllm_ref: ${{ steps.decide.outputs.vllm_ref }}
-      bump: ${{ steps.upstream.outputs.bump }}
+      ref: ${{ steps.resolve.outputs.ref }}
+      build: ${{ steps.resolve.outputs.build }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Resolve upstream state
-        id: upstream
+      - name: Resolve upstream release tag
+        id: resolve
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.vllm_ref }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          # .github/cuda-base holds one pinned ref per line: devel, then base.
-          mapfile -t pinned < <(grep -v '^\s*$' .github/cuda-base)
-          echo "pinned_devel=${pinned[0]}" >> "$GITHUB_OUTPUT"
-          echo "pinned_runtime=${pinned[1]}" >> "$GITHUB_OUTPUT"
-
-          devel_digest=$(docker buildx imagetools inspect nvidia/cuda:13.0.3-devel-ubuntu24.04 \
-            --format '{{.Manifest.Digest}}')
-          runtime_digest=$(docker buildx imagetools inspect nvidia/cuda:13.0.3-base-ubuntu24.04 \
-            --format '{{.Manifest.Digest}}')
-          echo "devel=nvidia/cuda:13.0.3-devel-ubuntu24.04@${devel_digest}" >> "$GITHUB_OUTPUT"
-          echo "runtime=nvidia/cuda:13.0.3-base-ubuntu24.04@${runtime_digest}" >> "$GITHUB_OUTPUT"
-
-          echo "pinned_ref=$(tr -d '[:space:]' < .github/vllm-ref)" >> "$GITHUB_OUTPUT"
-          latest_ref=$(gh api "repos/${UPSTREAM_REPO}/releases" --paginate \
-            --jq '[.[] | select(.draft == false and .prerelease == false)][0].tag_name')
-          case "$latest_ref" in
-            v[0-9]*.[0-9]*.[0-9]*) ;;
-            *) echo "Invalid upstream release tag: $latest_ref" >&2; exit 1 ;;
-          esac
-          echo "latest_ref=${latest_ref}" >> "$GITHUB_OUTPUT"
-
-          # auto   = same release line, built without a human in the loop
-          # review = different line, proposed as a pull request
-          # none   = the recorded ref is already the latest stable release
-          pinned_ref=$(tr -d '[:space:]' < .github/vllm-ref)
-          case "$pinned_ref" in
-            v[0-9]*.[0-9]*.[0-9]*) ;;
-            *) echo "Invalid recorded upstream ref: ${pinned_ref}" >&2; exit 1 ;;
-          esac
-          if [ "$latest_ref" = "$pinned_ref" ]; then
-            bump=none
-          elif [ "$(echo "$latest_ref" | cut -d. -f1-2)" = "$(echo "$pinned_ref" | cut -d. -f1-2)" ]; then
-            bump=auto
+          if [ -n "${INPUT_REF:-}" ]; then
+            ref=$INPUT_REF
           else
-            bump=review
+            ref=$(gh api "repos/${UPSTREAM_REPO}/releases?per_page=100" \
+              --jq '[.[] | select(.draft == false and .prerelease == false)][0].tag_name')
           fi
-          echo "bump=${bump}" >> "$GITHUB_OUTPUT"
-
-          echo "Resolved CUDA devel digest:  ${devel_digest}"
-          echo "Resolved CUDA runtime digest: ${runtime_digest}"
-          echo "Recorded vLLM release: ${pinned_ref}, latest: ${latest_ref}, action: ${bump}"
-
-      - name: Propose upstream release bump
-        if: github.event_name == 'schedule' && steps.upstream.outputs.bump == 'review'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_REF: ${{ steps.upstream.outputs.latest_ref }}
-          PREVIOUS_REF: ${{ steps.upstream.outputs.pinned_ref }}
-        run: |
-          set -euo pipefail
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git checkout -B "$BOT_BRANCH"
-          printf '%s\n' "$TARGET_REF" > .github/vllm-ref
-          git add .github/vllm-ref
-          git commit -m "Pin vLLM 2080 Ti Definitive to ${TARGET_REF}"
-          git push --force origin "$BOT_BRANCH"
-          body=$(printf '%s\n' \
-            "Upstream released \`${TARGET_REF}\` (currently pinned: \`${PREVIOUS_REF}\`)." \
-            "" \
-            "Merging this bumps \`.github/vllm-ref\` and triggers the image build," \
-            "which recompiles vLLM from that tag. Check the release notes for SM75" \
-            "route, profile-name and correctness changes before merging, and note" \
-            "that profile filenames have changed between releases." )
-          gh pr create --base main --head "$BOT_BRANCH" \
-            --title "Pin vLLM 2080 Ti Definitive to ${TARGET_REF}" \
-            --body "$body" \
-            || gh pr comment "$BOT_BRANCH" --body "$body"
-
-      - name: Decide whether to build
-        id: decide
-        env:
-          EVENT: ${{ github.event_name }}
-          OVERRIDE_REF: ${{ inputs.vllm_ref }}
-          DEVEL: ${{ steps.upstream.outputs.devel }}
-          RUNTIME: ${{ steps.upstream.outputs.runtime }}
-          PINNED_DEVEL: ${{ steps.upstream.outputs.pinned_devel }}
-          PINNED_RUNTIME: ${{ steps.upstream.outputs.pinned_runtime }}
-          PINNED_REF: ${{ steps.upstream.outputs.pinned_ref }}
-          LATEST_REF: ${{ steps.upstream.outputs.latest_ref }}
-          BUMP: ${{ steps.upstream.outputs.bump }}
-        run: |
-          set -euo pipefail
-          build=false
-          base_changed=false
-          vllm_ref="$PINNED_REF"
-
-          if [ "$DEVEL" != "$PINNED_DEVEL" ] || [ "$RUNTIME" != "$PINNED_RUNTIME" ]; then
-            base_changed=true
+          if [[ ! "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid upstream release tag: ${ref}" >&2
+            exit 1
           fi
-
-          case "$EVENT" in
-            push)
-              build=true
-              ;;
-            workflow_dispatch)
-              build=true
-              [ -n "$OVERRIDE_REF" ] && vllm_ref="$OVERRIDE_REF"
-              ;;
-            schedule)
-              if [ "$base_changed" = true ]; then
-                echo "CUDA base moved, will rebuild"
-                build=true
-              else
-                echo "CUDA bases unchanged"
-              fi
-              case "$BUMP" in
-                none)
-                  echo "recorded ref is already the latest stable release (${LATEST_REF})"
-                  ;;
-                auto)
-                  echo "same release line: building ${LATEST_REF}"
-                  build=true
-                  vllm_ref="$LATEST_REF"
-                  ;;
-                review)
-                  echo "${LATEST_REF} changes the release line; pull request opened, not building"
-                  ;;
-              esac
-              ;;
-          esac
-
-          {
-            echo "build=${build}"
-            echo "cuda_devel=${DEVEL}"
-            echo "cuda_runtime=${RUNTIME}"
-            echo "base_changed=${base_changed}"
-            echo "vllm_ref=${vllm_ref}"
-          } >> "$GITHUB_OUTPUT"
+          recorded=$(tr -d '[:space:]' < .github/vllm-ref)
+          if [ "$EVENT_NAME" != "workflow_dispatch" ] && [ "$EVENT_NAME" != "push" ] && [ "$ref" = "$recorded" ]; then
+            echo "Already built ${ref}; nothing to do."
+            build=false
+          else
+            build=true
+          fi
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
+          echo "build=${build}" >> "$GITHUB_OUTPUT"
+          echo "latest stable upstream release: ${ref}; recorded: ${recorded}; build: ${build}"
 
   build:
-    needs: detect
-    if: needs.detect.outputs.build == 'true'
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
     runs-on: ubuntu-latest
-    # GitHub kills a job at 360 minutes; keep headroom so a slow first build
-    # fails cleanly instead of being cancelled mid-export.
-    timeout-minutes: 355
+    timeout-minutes: 350
     steps:
-      - name: Check out repository
+      - name: Check out packaging repository
+        uses: actions/checkout@v4
+
+      - name: Check out upstream release
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          repository: weicj/vLLM-2080Ti-Definitive
+          ref: ${{ needs.resolve.outputs.ref }}
+          path: upstream
+          fetch-depth: 1
+
+      - name: Verify release metadata
+        env:
+          REF: ${{ needs.resolve.outputs.ref }}
+        run: |
+          set -euo pipefail
+          source upstream/PROJECT_RELEASE.env
+          test "v${FORK_RELEASE}" = "$REF" || {
+            echo "${REF} does not match upstream PROJECT_RELEASE.env (v${FORK_RELEASE})." >&2; exit 1; }
+          test "$(tr -d '[:space:]' < upstream/VERSION)" = "$FORK_RELEASE" || {
+            echo 'upstream VERSION and PROJECT_RELEASE.env disagree.' >&2; exit 1; }
+          echo "Upstream release: v${FORK_RELEASE}; vLLM: ${DOCKER_VLLM_VERSION}; base: ${DOCKER_BASE_IMAGE}"
+
+      - name: Validate upstream scripts
+        run: |
+          set -euo pipefail
+          cd upstream
+          for script in build.sh launcher.sh update.sh tools/docker_runtime.sh tools/validate_profiles.sh; do
+            bash -n "$script"
+          done
+          bash tools/validate_profiles.sh
+          bash tests/standalone_tests/launcher_profile_schema.sh
 
       - name: Free runner disk space
         run: |
-          df -h
+          set -euo pipefail
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           sudo docker image prune -af || true
           df -h
+
+      - name: Check disk capacity
+        env:
+          MIN_FREE_GB: '20'
+        run: |
+          set -euo pipefail
+          docker_root=$(docker info --format '{{.DockerRootDir}}')
+          avail_gb=$(( $(df -Pk "$docker_root" | awk 'NR==2 {print $4}') / 1048576 ))
+          echo "Docker storage: $docker_root (${avail_gb} GiB free, need ${MIN_FREE_GB} GiB)"
+          df -h "$docker_root"
+          if (( avail_gb < MIN_FREE_GB )); then
+            echo "::error title=Insufficient disk for this image::Docker storage on ${docker_root} has ${avail_gb} GiB free but ${MIN_FREE_GB} GiB is required."
+            exit 1
+          fi
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -271,59 +152,25 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=${{ needs.detect.outputs.vllm_ref }}
-            type=ref,event=tag
-            type=sha,format=long
-          labels: |
-            io.github.zlwu.upstream-ref=${{ needs.detect.outputs.vllm_ref }}
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.description=Standalone vLLM 2080 Ti Definitive Edition (SM75) runtime
-            org.opencontainers.image.licenses=Apache-2.0
-            org.opencontainers.image.base.digest=${{ needs.detect.outputs.cuda_runtime }}
-
-      # Registry cache, not actions/cache: the builder stage is tens of
-      # gigabytes and would blow the 10 GB GitHub Actions cache budget.
-      # `mode=max` is required so the expensive runtime-builder stage is cached,
-      # not just the final image layers.
-      - name: Build and push amd64 image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64
-          push: true
-          build-args: |
-            VLLM_REF=${{ needs.detect.outputs.vllm_ref }}
-            CUDA_DEVEL_BASE=${{ needs.detect.outputs.cuda_devel }}
-            CUDA_RUNTIME_BASE=${{ needs.detect.outputs.cuda_runtime }}
-            MAX_JOBS=${{ inputs.max_jobs || '4' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: |
-            type=registry,ref=${{ env.IMAGE_NAME }}:buildcache
-          cache-to: |
-            type=registry,ref=${{ env.IMAGE_NAME }}:buildcache,mode=max,oci-mediatypes=true,image-manifest=true
-
-      # `.github/vllm-ref` is the recorded last-built upstream release. Writing
-      # it after a successful push is what makes the scheduled check idempotent
-      # without a human bumping the pin. This push uses GITHUB_TOKEN, so it does
-      # not trigger another workflow run.
-      - name: Record the built upstream ref
-        if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+      - name: Build with the upstream release's build.sh
+        env:
+          REF: ${{ needs.resolve.outputs.ref }}
+          MAX_JOBS: ${{ inputs.max_jobs || '2' }}
+          DOCKER_BUILDKIT: '1'
+          BUILDX_NO_DEFAULT_ATTESTATIONS: '1'
         run: |
           set -euo pipefail
-          ref='${{ needs.detect.outputs.vllm_ref }}'
-          case "$ref" in
-            v[0-9]*.[0-9]*.[0-9]*) ;;
-            *) echo "not a release tag (${ref}); leaving the marker alone"; exit 0 ;;
-          esac
+          cd upstream
+          VLLM_DOCKER_IMAGE="${IMAGE_NAME}:${REF}" MAX_JOBS="$MAX_JOBS" ./build.sh
+          docker tag "${IMAGE_NAME}:${REF}" "${IMAGE_NAME}:sha-${GITHUB_SHA}"
+          docker push "${IMAGE_NAME}:${REF}"
+          docker push "${IMAGE_NAME}:sha-${GITHUB_SHA}"
+          docker image inspect "${IMAGE_NAME}:${REF}" --format '{{ index .Config.Labels "io.github.weicj.vllm.upstream-version" }} {{ index .Config.Labels "org.opencontainers.image.version" }}'
+
+      - name: Record the built upstream ref
+        run: |
+          set -euo pipefail
+          ref='${{ needs.resolve.outputs.ref }}'
           if [ "$(tr -d '[:space:]' < .github/vllm-ref)" = "$ref" ]; then
             echo ".github/vllm-ref already records ${ref}"
             exit 0
@@ -335,33 +182,18 @@ jobs:
           git commit -m "Record built upstream ref ${ref}"
           git push origin HEAD:main || echo 'push failed; the ref will be re-detected next run'
 
-      # Record the base digests only after the image published, so a failed
-      # build leaves the pins untouched and the next check retries them.
-      - name: Record the new base digests
-        if: needs.detect.outputs.base_changed == 'true' && github.ref == 'refs/heads/main'
-        run: |
-          set -euo pipefail
-          printf '%s\n%s\n' \
-            '${{ needs.detect.outputs.cuda_devel }}' \
-            '${{ needs.detect.outputs.cuda_runtime }}' > .github/cuda-base
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add .github/cuda-base
-          git commit -m "Track CUDA base digests"
-          git push origin HEAD:main || echo 'push failed; the digests will be re-detected next run'
-
       - name: Summary
         run: |
           {
-            echo "### Image pushed"
+            echo '### Image pushed'
             echo
             echo '```'
-            echo "${{ steps.meta.outputs.tags }}"
+            echo '${{ env.IMAGE_NAME }}:${{ needs.resolve.outputs.ref }}'
+            echo '${{ env.IMAGE_NAME }}:sha-${{ github.sha }}'
             echo '```'
             echo
-            echo "| input | value |"
-            echo "| --- | --- |"
-            echo "| upstream ref | \`${{ needs.detect.outputs.vllm_ref }}\` |"
-            echo "| CUDA devel base | \`${{ needs.detect.outputs.cuda_devel }}\` |"
-            echo "| CUDA runtime base | \`${{ needs.detect.outputs.cuda_runtime }}\` |"
+            echo '| input | value |'
+            echo '| --- | --- |'
+            echo '| upstream ref | `${{ needs.resolve.outputs.ref }}` |'
+            echo '| `:latest` | not moved (still 0.2.x until the 0.3.x service wrapper is validated) |'
           } >> "$GITHUB_STEP_SUMMARY"
